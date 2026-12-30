@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/SaiYashwanthRanga/nesca-nearby-marketplace/actions/workflows/ci.yml/badge.svg)](https://github.com/SaiYashwanthRanga/nesca-nearby-marketplace/actions/workflows/ci.yml)
 
+**Live demo:** https://nesca-nearby-marketplace.onrender.com (free hosting: the first load after a quiet spell takes 30–60 s to wake up)
+
 Find nearby businesses and services from a plain-language request such as
 "pharmacies near me", "24 hour pharmacy in Banjara Hills" or "biryani within 3 km".
 Results are **live OpenStreetMap data**, not sample listings, and refresh whenever the
