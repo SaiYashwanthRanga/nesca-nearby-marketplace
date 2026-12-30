@@ -24,11 +24,13 @@ from .cache import TTLCache
 from .geo import USER_AGENT, haversine_m
 from .intent import CATEGORIES, SearchIntent
 
-MIRRORS = [m.strip() for m in os.getenv("OVERPASS_MIRRORS", ",".join([
+PUBLIC_MIRRORS = [
     "https://overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
-])).split(",") if m.strip()]
+]
+# Server-side list (overridable); the browser fallback always gets the public list.
+MIRRORS = [m.strip() for m in os.getenv("OVERPASS_MIRRORS", ",".join(PUBLIC_MIRRORS)).split(",") if m.strip()]
 
 PHOTON = os.getenv("PHOTON_URL", "https://photon.komoot.io/api/")
 OVERPASS_COOLDOWN_S = 60   # after every mirror fails, skip Overpass for a minute (circuit breaker)
@@ -212,37 +214,38 @@ def _matches_keywords(place: dict, keywords: list[str]) -> bool:
     return any(kw in hay for kw in keywords)
 
 
-async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lon: float) -> dict:
-    if not intent.category and not any(map(_safe, intent.keywords or [intent.raw])):
-        raise PlacesError("Tell me what you are looking for, e.g. “pharmacies near me”.")
+class PlacesUnavailable(PlacesError):
+    """Every server-side provider failed. Carries the plan so the browser can fetch the data itself."""
 
+    def __init__(self, message: str, steps: list[dict]):
+        super().__init__(message)
+        self.steps = steps
+
+
+def plan(intent: SearchIntent, lat: float, lon: float) -> list[dict]:
+    """The radius ladder for this search, each with its Overpass query."""
     radii = [intent.radius_m] + ([] if intent.radius_explicit else [r for r in EXPANSION_STEPS if r > intent.radius_m])
-    notices: list[str] = []
-    places: list[dict] = []
-    host = ""
-    cached = True
-    radius = intent.radius_m
-    for radius in radii:
-        query = build_query(intent, lat, lon, radius)
-        key = f"{round(lat, 4)}:{round(lon, 4)}:{radius}:{query}"
-        hit = _cache.get(key)
-        if hit is None:
-            cached = False
-            elements, host = await _fetch(client, intent, query, lat, lon, radius)
-            hit = (elements, host)
-            _cache.set(key, hit)
-        elements, host = hit
-        seen, places = set(), []
-        for el in elements:
-            p = normalise(el, lat, lon, intent.category)
-            # Same shop mapped as node + building: dedupe by name and ~30 m proximity.
-            if p and (sig := (p["name"].lower(), round(p["lat"], 3), round(p["lon"], 3))) not in seen:
-                seen.add(sig)
-                places.append(p)
-        if len(places) >= MIN_RESULTS:
-            break
-    if "backup" in host:
-        notices.append(BACKUP_NOTICE)
+    return [{"radius": r, "query": build_query(intent, lat, lon, r)} for r in radii]
+
+
+def collect(elements: list, lat: float, lon: float, category: str | None) -> list[dict]:
+    """Normalise raw OSM elements and drop duplicates. Tolerates malformed input (it may come from a browser)."""
+    seen, out = set(), []
+    for el in elements:
+        try:
+            p = normalise(el, lat, lon, category)
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+        # Same shop mapped as node + building: dedupe by name and ~30 m proximity.
+        if p and (sig := (p["name"].lower(), round(p["lat"], 3), round(p["lon"], 3))) not in seen:
+            seen.add(sig)
+            out.append(p)
+    return out
+
+
+def finish(intent: SearchIntent, places: list[dict], radius: int, source: str, notices: list[str]) -> dict:
+    """Soft filters, sorting and the user-facing notices. Shared by server-side and browser-fetched searches."""
+    notices = list(notices)
     if radius != intent.radius_m:
         notices.append(f"Few results within {intent.radius_m / 1000:g} km, so the search was widened to {radius / 1000:g} km.")
 
@@ -263,10 +266,35 @@ async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lo
         else:
             notices.append("None of these list 24/7 hours on OpenStreetMap, so all results are shown. Call ahead to check.")
 
-    places.sort(key=lambda p: p["distance_m"])
-    return {
-        "places": places[:MAX_RESULTS],
-        "radius_m": radius,
-        "source": f"OpenStreetMap via {'Photon' if 'backup' in host else 'Overpass'} ({host})" + (" · cached" if cached else ""),
-        "notices": notices,
-    }
+    places = sorted(places, key=lambda p: p["distance_m"])
+    return {"places": places[:MAX_RESULTS], "radius_m": radius, "source": source, "notices": notices}
+
+
+async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lon: float) -> dict:
+    if not intent.category and not any(map(_safe, intent.keywords or [intent.raw])):
+        raise PlacesError("Tell me what you are looking for, e.g. “pharmacies near me”.")
+
+    steps = plan(intent, lat, lon)
+    places: list[dict] = []
+    host = ""
+    cached = True
+    radius = intent.radius_m
+    for step in steps:
+        radius = step["radius"]
+        key = f"{round(lat, 4)}:{round(lon, 4)}:{radius}:{step['query']}"
+        hit = _cache.get(key)
+        if hit is None:
+            cached = False
+            try:
+                hit = await _fetch(client, intent, step["query"], lat, lon, radius)
+            except PlacesError as exc:
+                raise PlacesUnavailable(str(exc), steps) from exc
+            _cache.set(key, hit)
+        elements, host = hit
+        places = collect(elements, lat, lon, intent.category)
+        if len(places) >= MIN_RESULTS:
+            break
+
+    backup = "backup" in host
+    source = f"OpenStreetMap via {'Photon' if backup else 'Overpass'} ({host})" + (" · cached" if cached else "")
+    return finish(intent, places, radius, source, [BACKUP_NOTICE] if backup else [])

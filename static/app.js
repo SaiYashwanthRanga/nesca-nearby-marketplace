@@ -108,9 +108,11 @@ function setLocation(lat, lon, label, { reverse = false } = {}) {
   $("locInput").value = label;
   drawYou();
   if (reverse) {
-    fetch(`/api/reverse?lat=${lat}&lon=${lon}`).then((r) => r.json()).then((d) => {
-      if (state.lat === lat && state.lon === lon && d.label) { state.label = d.label; $("locInput").value = d.label; syncUrl(); }
-    }).catch(() => {});
+    fetch(`/api/reverse?lat=${lat}&lon=${lon}`).then((r) => r.json())
+      .then(async (d) => (/^-?\d+\.\d+, -?\d+\.\d+$/.test(d.label) ? (await browserReverse(lat, lon)) || d.label : d.label))
+      .then((label) => {
+        if (state.lat === lat && state.lon === lon && label) { state.label = label; $("locInput").value = label; syncUrl(); }
+      }).catch(() => {});
   }
   runSearch();
 }
@@ -154,8 +156,9 @@ $("locForm").addEventListener("submit", async (e) => {
   const bias = state.lat !== null ? `&lat=${state.lat}&lon=${state.lon}` : "";
   try {
     const r = await fetch(`/api/geocode?q=${encodeURIComponent(text)}${bias}`);
-    const d = await r.json();
-    if (!r.ok) throw new Error(d.error || "Couldn't find that place.");
+    let d = await r.json();
+    if (r.status === 503 && d.client_fallback) d = await browserGeocode(text, new AbortController().signal);
+    else if (!r.ok) throw new Error(d.error || "Couldn't find that place.");
     moveMap(() => map.setView([d.lat, d.lon], 14));
     setLocation(d.lat, d.lon, shorten(d.label));
   } catch (err) {
@@ -195,10 +198,28 @@ async function runSearch() {
 
   const params = new URLSearchParams({ q: state.q, lat: state.lat, lon: state.lon });
   if (state.category) params.set("category", state.category);
+  const signal = inflight.signal;
   try {
-    const r = await fetch(`/api/search?${params}`, { signal: inflight.signal });
-    const d = await r.json();
+    let r = await fetch(`/api/search?${params}`, { signal });
+    let d = await r.json();
     if (seq !== requestSeq) return;
+
+    // "...in Banjara Hills" but the server can't reach the geocoder: resolve it here and ask again.
+    if (r.status === 503 && d.client_fallback?.geocode) {
+      const place = await browserGeocode(d.client_fallback.geocode, signal);
+      params.set("lat", place.lat); params.set("lon", place.lon); params.set("resolved_place", place.label);
+      r = await fetch(`/api/search?${params}`, { signal });
+      d = await r.json();
+      if (seq !== requestSeq) return;
+    }
+    // The server's IP is rate-limited by the free map servers: fetch the data from this browser instead.
+    if (r.status === 503 && d.client_fallback?.steps) {
+      setStatus([note("Map servers are busy for our server, so your browser is fetching live data directly…", "info", "wifi")]);
+      d = await browserSearch(d, signal);
+      if (seq !== requestSeq) return;
+      render(d);
+      return;
+    }
     if (!r.ok) throw new Error(d.error || `Search failed (HTTP ${r.status}).`);
     render(d);
   } catch (err) {
@@ -206,6 +227,67 @@ async function runSearch() {
     $("results").replaceChildren();
     setStatus([errorNote(err instanceof TypeError ? "You seem to be offline. Check your connection." : err.message)]);
   }
+}
+
+// ---------- browser fallback ----------
+// Free OSM servers often refuse shared cloud IPs (our host) but happily serve a normal visitor.
+// The server still owns the logic: it supplies the exact queries and post-processes what we fetch.
+async function browserSearch(plan, signal) {
+  const { steps, mirrors } = plan.client_fallback;
+  const order = [...mirrors].sort((a, b) => (a.includes("kumi") ? -1 : b.includes("kumi") ? 1 : 0));
+  let last = null;
+  for (const step of steps) {
+    const { elements, source } = await browserOverpass(step.query, order, signal);
+    const r = await fetch("/api/search/process", {
+      method: "POST", signal, headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        q: state.q, category: state.category, lat: plan.center.lat, lon: plan.center.lon,
+        center_label: plan.center.label, radius: step.radius, source, elements: elements.slice(0, 3000),
+      }),
+    });
+    last = await r.json();
+    if (!r.ok) throw new Error(last.error || "Couldn't process the map data.");
+    if (last.enough) break;
+  }
+  return last;
+}
+
+async function browserOverpass(query, mirrors, signal) {
+  for (const url of mirrors) {
+    try {
+      const r = await fetch(url, { method: "POST", body: new URLSearchParams({ data: query }), signal: anySignal(signal, 25000) });
+      if (!r.ok) continue;
+      const data = await r.json();
+      if (data.remark?.includes("runtime error") && !data.elements?.length) continue;
+      return { elements: data.elements || [], source: url };
+    } catch (err) {
+      if (signal.aborted) throw err;
+    }
+  }
+  throw new Error("The free map servers are busy right now. Please try again in a minute.");
+}
+
+async function browserGeocode(text, signal) {
+  const p = new URLSearchParams({ q: text, format: "jsonv2", limit: "1" });
+  if (state.lat !== null) p.set("viewbox", `${state.lon - 0.5},${state.lat + 0.5},${state.lon + 0.5},${state.lat - 0.5}`);
+  const r = await fetch(`https://nominatim.openstreetmap.org/search?${p}`, { signal });
+  const rows = r.ok ? await r.json() : [];
+  if (!rows.length) throw new Error(`Couldn't find a place called “${text}”. Try adding the city name.`);
+  return { lat: +rows[0].lat, lon: +rows[0].lon, label: shorten(rows[0].display_name) };
+}
+
+async function browserReverse(lat, lon) {
+  const r = await fetch(`https://nominatim.openstreetmap.org/reverse?lat=${lat}&lon=${lon}&format=jsonv2&zoom=16`);
+  const a = (await r.json()).address || {};
+  return [a.suburb || a.neighbourhood, a.city || a.town || a.village].filter(Boolean).join(", ");
+}
+
+function anySignal(signal, ms) {
+  const c = new AbortController();
+  const t = setTimeout(() => c.abort(), ms);
+  signal.addEventListener("abort", () => c.abort(), { once: true });
+  c.signal.addEventListener("abort", () => clearTimeout(t), { once: true });
+  return c.signal;
 }
 
 // "Understood as" row: makes the parsing visible, so users can trust (and correct) it.

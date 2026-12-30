@@ -25,6 +25,10 @@ class GeoError(Exception):
     pass
 
 
+class GeoUnavailable(GeoError):
+    """The geocoder could not be reached or refused us (e.g. a cloud IP is rate-limited)."""
+
+
 async def _throttled_get(client: httpx.AsyncClient, path: str, params: dict) -> httpx.Response:
     global _last_call
     async with _lock:
@@ -37,8 +41,9 @@ async def _throttled_get(client: httpx.AsyncClient, path: str, params: dict) -> 
         finally:
             _last_call = time.monotonic()
     if resp.status_code == 429:
-        raise GeoError("The free geocoder is rate-limiting us. Wait a few seconds and try again.")
-    resp.raise_for_status()
+        raise GeoUnavailable("The free geocoder is rate-limiting us. Wait a few seconds and try again.")
+    if resp.status_code >= 400:
+        raise GeoUnavailable(f"The geocoder refused the request (HTTP {resp.status_code}).")
     return resp
 
 
@@ -55,7 +60,7 @@ async def geocode(client: httpx.AsyncClient, text: str, bias: tuple[float, float
     try:
         resp = await _throttled_get(client, "/search", params)
     except httpx.HTTPError as exc:
-        raise GeoError(f"Could not reach the geocoder ({exc.__class__.__name__}).") from exc
+        raise GeoUnavailable(f"Could not reach the geocoder ({exc.__class__.__name__}).") from exc
     rows = resp.json()
     if not rows:
         raise GeoError(f"Could not find a place called “{text}”. Try adding the city name.")

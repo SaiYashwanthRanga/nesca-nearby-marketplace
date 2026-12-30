@@ -61,8 +61,14 @@ FastAPI (app/main.py)
 
 ### Handling limits and failures
 
-- **Overpass busy or rate-limited (429/504)**: fails over to the next mirror, then shows a
-  clear error with a Retry button.
+- **Overpass busy or rate-limited (429/504)**: fails over to the next mirror, then to
+  **Photon** (an independent OSM search) behind a 60-second circuit breaker.
+- **Server's own IP blocked** (found in deployment: the free OSM servers refuse Render's shared
+  cloud IPs, including Nominatim): the API replies `503` with the exact Overpass queries to run.
+  The **browser** fetches them from the visitor's own connection and posts the raw results to
+  `POST /api/search/process`, which runs the same normalise, filter and sort pipeline. Geocoding
+  falls back to Nominatim from the browser in the same way. The logic stays on the server, and
+  only the network hop moves.
 - **Nominatim policy** (1 req/s, identify yourself, cache): enforced with an async lock,
   a User-Agent and a 24 h cache.
 - **Location permission denied**: explains why and focuses the manual location box.
