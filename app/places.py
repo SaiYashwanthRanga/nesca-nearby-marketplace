@@ -1,0 +1,192 @@
+"""Live nearby places from OpenStreetMap via the Overpass API.
+
+Why Overpass: it is free, needs no API key or billing account, returns real
+crowd-maintained business data worldwide, and its terms allow this use.
+Trade-offs: coverage and opening hours are thinner than Google Places, and the
+public servers are shared, so we cache, retry across mirrors and degrade
+gracefully instead of failing the whole search.
+"""
+
+import os
+import re
+
+import httpx
+
+from .cache import TTLCache
+from .geo import USER_AGENT, haversine_m
+from .intent import CATEGORIES, SearchIntent
+
+MIRRORS = [m.strip() for m in os.getenv("OVERPASS_MIRRORS", ",".join([
+    "https://overpass-api.de/api/interpreter",
+    "https://overpass.private.coffee/api/interpreter",
+    "https://overpass.kumi.systems/api/interpreter",
+])).split(",") if m.strip()]
+
+MIN_RESULTS = 5            # below this we widen the radius (unless the user fixed it)
+EXPANSION_STEPS = [5000, 10000]
+MAX_RESULTS = 60
+POI_KEYS = "shop|amenity|tourism|leisure|office|craft|healthcare"
+UNNAMED_OK = {"atm", "parking", "ev_charging", "fuel", "police"}
+
+_cache = TTLCache(ttl_seconds=10 * 60)
+
+
+class PlacesError(Exception):
+    pass
+
+
+def _safe(word: str) -> str:
+    """Keywords go into an Overpass regex; allow only letters, digits and spaces."""
+    return re.sub(r"[^a-z0-9 ]", "", word.lower()).strip()
+
+
+def build_query(intent: SearchIntent, lat: float, lon: float, radius: int) -> str:
+    around = f"(around:{radius},{lat:.6f},{lon:.6f})"
+    selectors = []
+    if intent.category:
+        for key, values in CATEGORIES[intent.category][1]:
+            selectors.append(f'nwr["{key}"~"^({values})$"]{around};')
+    else:
+        for kw in filter(None, map(_safe, intent.keywords or [intent.raw])):
+            selectors.append(f'nwr["name"~"{kw}",i][~"^({POI_KEYS})$"~"."]{around};')
+            selectors.append(f'nwr["cuisine"~"{kw}",i]{around};')
+            selectors.append(f'nwr["shop"~"{kw}",i]{around};')
+            selectors.append(f'nwr["amenity"~"{kw}",i]{around};')
+    body = "\n  ".join(selectors)
+    return f"[out:json][timeout:20];\n(\n  {body}\n);\nout center tags {MAX_RESULTS * 3};"
+
+
+async def _run_overpass(client: httpx.AsyncClient, query: str) -> tuple[list[dict], str]:
+    """Try each mirror in turn. Returns (elements, mirror_host)."""
+    errors = []
+    for url in MIRRORS:
+        host = httpx.URL(url).host
+        try:
+            resp = await client.post(url, data={"data": query}, headers={"User-Agent": USER_AGENT}, timeout=25)
+        except httpx.HTTPError as exc:
+            errors.append(f"{host}: {exc.__class__.__name__}")
+            continue
+        if resp.status_code in (429, 502, 503, 504):
+            errors.append(f"{host}: HTTP {resp.status_code} (busy or rate-limited)")
+            continue
+        if resp.status_code != 200:
+            errors.append(f"{host}: HTTP {resp.status_code}")
+            continue
+        try:
+            data = resp.json()
+        except ValueError:
+            errors.append(f"{host}: non-JSON response")
+            continue
+        remark = data.get("remark", "")
+        if "runtime error" in remark and not data.get("elements"):
+            errors.append(f"{host}: {remark[:80]}")
+            continue
+        return data.get("elements", []), host
+    raise PlacesError("All map data servers are busy right now. " + "; ".join(errors))
+
+
+def _address(tags: dict) -> str:
+    street = " ".join(p for p in (tags.get("addr:housenumber"), tags.get("addr:street")) if p)
+    parts = [tags.get("addr:full"), street, tags.get("addr:suburb"), tags.get("addr:city"), tags.get("addr:postcode")]
+    return ", ".join(dict.fromkeys(p for p in parts if p))
+
+
+def _kind(tags: dict) -> str:
+    for key in ("amenity", "shop", "tourism", "leisure", "healthcare", "office", "craft"):
+        if tags.get(key):
+            return tags[key].replace("_", " ").split(";")[0]
+    return "place"
+
+
+def normalise(el: dict, lat: float, lon: float, category: str | None) -> dict | None:
+    tags = el.get("tags", {})
+    plat = el.get("lat") or el.get("center", {}).get("lat")
+    plon = el.get("lon") or el.get("center", {}).get("lon")
+    if plat is None or plon is None:
+        return None
+    name = tags.get("name:en") or tags.get("name") or tags.get("brand") or tags.get("operator")
+    kind = _kind(tags)
+    if not name:
+        if category not in UNNAMED_OK:
+            return None  # unnamed shops are mostly mapping noise; hide them
+        name = kind.title()
+    hours = tags.get("opening_hours")
+    return {
+        "id": f"{el['type']}/{el['id']}",
+        "name": name,
+        "kind": kind,
+        "lat": plat,
+        "lon": plon,
+        "distance_m": round(haversine_m(lat, lon, plat, plon)),
+        "address": _address(tags),
+        "phone": tags.get("phone") or tags.get("contact:phone"),
+        "website": tags.get("website") or tags.get("contact:website"),
+        "opening_hours": hours,
+        "is_24_7": hours == "24/7",
+        "cuisine": tags.get("cuisine"),
+        "osm_url": f"https://www.openstreetmap.org/{el['type']}/{el['id']}",
+        "directions_url": f"https://www.google.com/maps/dir/?api=1&destination={plat},{plon}",
+    }
+
+
+def _matches_keywords(place: dict, keywords: list[str]) -> bool:
+    hay = " ".join(str(place.get(k) or "") for k in ("name", "cuisine", "kind")).lower()
+    return any(kw in hay for kw in keywords)
+
+
+async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lon: float) -> dict:
+    if not intent.category and not any(map(_safe, intent.keywords or [intent.raw])):
+        raise PlacesError("Tell me what you are looking for, e.g. “pharmacies near me”.")
+
+    radii = [intent.radius_m] + ([] if intent.radius_explicit else [r for r in EXPANSION_STEPS if r > intent.radius_m])
+    notices: list[str] = []
+    places: list[dict] = []
+    host = ""
+    cached = True
+    radius = intent.radius_m
+    for radius in radii:
+        query = build_query(intent, lat, lon, radius)
+        key = f"{round(lat, 4)}:{round(lon, 4)}:{radius}:{query}"
+        hit = _cache.get(key)
+        if hit is None:
+            cached = False
+            elements, host = await _run_overpass(client, query)
+            hit = (elements, host)
+            _cache.set(key, hit)
+        elements, host = hit
+        seen, places = set(), []
+        for el in elements:
+            p = normalise(el, lat, lon, intent.category)
+            # Same shop mapped as node + building: dedupe by name and ~30 m proximity.
+            if p and (sig := (p["name"].lower(), round(p["lat"], 3), round(p["lon"], 3))) not in seen:
+                seen.add(sig)
+                places.append(p)
+        if len(places) >= MIN_RESULTS:
+            break
+    if radius != intent.radius_m:
+        notices.append(f"Few results within {intent.radius_m / 1000:g} km, so the search was widened to {radius / 1000:g} km.")
+
+    # Category search with extra words ("biryani", "apollo"): prefer exact matches, fall back softly.
+    kws = [k for k in map(_safe, intent.keywords) if k]
+    if intent.category and kws:
+        matching = [p for p in places if _matches_keywords(p, kws)]
+        if matching:
+            places = matching
+        else:
+            label = intent.label.lower()
+            notices.append(f"No {label} matched “{' '.join(kws)}” by name, so all nearby {label} are shown.")
+
+    if intent.only_24_7:
+        open_all_day = [p for p in places if p["is_24_7"]]
+        if open_all_day:
+            places = open_all_day
+        else:
+            notices.append("None of these list 24/7 hours on OpenStreetMap, so all results are shown. Call ahead to check.")
+
+    places.sort(key=lambda p: p["distance_m"])
+    return {
+        "places": places[:MAX_RESULTS],
+        "radius_m": radius,
+        "source": f"OpenStreetMap via Overpass ({host})" + (" · cached" if cached else ""),
+        "notices": notices,
+    }

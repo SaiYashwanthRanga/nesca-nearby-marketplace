@@ -1,0 +1,14 @@
+# One-click free deploy on Render: New > Blueprint > point at this repo.
+services:
+  - type: web
+    name: nesca-nearby-marketplace
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
+    healthCheckPath: /api/health
+    envVars:
+      - key: APP_USER_AGENT
+        value: NescaNearbyPrototype/0.1
+      - key: OPENAI_API_KEY
+        sync: false

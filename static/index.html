@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#ffffff">
+  <title>Nearby · find what you need, close by</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700;800&display=swap">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app">
+    <aside class="panel">
+      <header class="masthead">
+        <div class="logo" aria-hidden="true">
+          <svg viewBox="0 0 32 32"><path d="M16 3c-5.8 0-10.5 4.5-10.5 10.2 0 7.4 8.6 14.6 9.6 15.4.5.4 1.3.4 1.8 0 1-.8 9.6-8 9.6-15.4C26.5 7.5 21.8 3 16 3Z" fill="currentColor"/><circle cx="16" cy="13" r="4.2" fill="#fff"/></svg>
+        </div>
+        <div>
+          <h1>Nearby</h1>
+          <p class="tagline">Ask for anything. See what's open around you.</p>
+        </div>
+      </header>
+
+      <section class="controls">
+        <form id="searchForm" class="search" autocomplete="off" role="search">
+          <span class="ico" data-icon="search"></span>
+          <input id="searchInput" placeholder="Pharmacies near me, biryani within 3 km…" aria-label="What do you need?">
+          <button id="clearBtn" class="icon-btn" type="button" aria-label="Clear search"><span data-icon="x"></span></button>
+        </form>
+
+        <div class="locrow">
+          <form id="locForm" class="loc" autocomplete="off">
+            <span class="ico" data-icon="pin"></span>
+            <input id="locInput" placeholder="Enter an area or city" aria-label="Location">
+          </form>
+          <button id="gpsBtn" class="pill-btn" type="button"><span data-icon="locate"></span><span class="lbl">Use my location</span></button>
+        </div>
+
+        <div id="chips" class="chips" aria-label="Quick categories"></div>
+      </section>
+
+      <div id="status" class="status" role="status" aria-live="polite"></div>
+      <ul id="results" class="results"></ul>
+
+      <footer class="foot">
+        Live data © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors
+        · Overpass API · Nominatim
+      </footer>
+    </aside>
+    <main id="map" aria-label="Map of results"></main>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
