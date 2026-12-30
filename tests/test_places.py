@@ -18,6 +18,7 @@ def mock_client(handler):
 @pytest.fixture(autouse=True)
 def clear_cache():
     places._cache._store.clear()
+    places._overpass_down_until = 0.0
 
 
 def test_query_uses_category_tags():
@@ -78,3 +79,32 @@ async def test_24_7_filter_falls_back_with_notice():
     async with mock_client(lambda req: httpx.Response(200, json={"elements": els})) as c:
         r = await places.search(c, parse_rules("24 hour pharmacy"), LAT, LON)
     assert len(r["places"]) == 6 and "24/7" in r["notices"][0]
+
+
+PHOTON_OK = {"features": [
+    {"properties": {"osm_type": "N", "osm_id": i, "osm_key": "amenity", "osm_value": "pharmacy",
+                    "name": f"Pharmacy {i}", "street": "Road No 1", "city": "Hyderabad"},
+     "geometry": {"coordinates": [78.449 + i / 1000, 17.413]}}
+    for i in range(6)
+]}
+
+
+async def test_falls_back_to_photon_when_all_mirrors_fail():
+    hosts = []
+
+    def handler(req):
+        hosts.append(req.url.host)
+        if req.url.host == "photon.komoot.io":
+            assert "bbox" in req.url.params and "osm_tag" in req.url.params
+            return httpx.Response(200, json=PHOTON_OK)
+        return httpx.Response(429)
+
+    async with mock_client(handler) as c:
+        r = await places.search(c, parse_rules("pharmacy"), LAT, LON)
+        assert len(r["places"]) == 6 and r["places"][0]["address"] == "Road No 1, Hyderabad"
+        assert "Photon" in r["source"] and places.BACKUP_NOTICE in r["notices"]
+        # circuit breaker: a second search skips the dead mirrors entirely
+        places._cache._store.clear()
+        before = len(hosts)
+        await places.search(c, parse_rules("atm"), LAT, LON)
+        assert set(hosts[before:]) == {"photon.komoot.io"}

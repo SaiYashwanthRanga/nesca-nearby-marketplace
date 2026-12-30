@@ -5,10 +5,18 @@ crowd-maintained business data worldwide, and its terms allow this use.
 Trade-offs: coverage and opening hours are thinner than Google Places, and the
 public servers are shared, so we cache, retry across mirrors and degrade
 gracefully instead of failing the whole search.
+
+Fallback: public Overpass servers often rate-limit shared cloud IPs (seen on
+Render). When every mirror fails we switch to Photon (photon.komoot.io), an
+independent, keyless OSM search engine. It matches names rather than tags, so
+results can be less complete; the UI says so.
 """
 
+import asyncio
+import math
 import os
 import re
+import time
 
 import httpx
 
@@ -22,6 +30,11 @@ MIRRORS = [m.strip() for m in os.getenv("OVERPASS_MIRRORS", ",".join([
     "https://overpass.kumi.systems/api/interpreter",
 ])).split(",") if m.strip()]
 
+PHOTON = os.getenv("PHOTON_URL", "https://photon.komoot.io/api/")
+OVERPASS_COOLDOWN_S = 60   # after every mirror fails, skip Overpass for a minute (circuit breaker)
+BACKUP_NOTICE = ("The main map servers are busy, so these results come from a backup search. "
+                 "Places whose names don't mention what you searched for may be missing.")
+
 MIN_RESULTS = 5            # below this we widen the radius (unless the user fixed it)
 EXPANSION_STEPS = [5000, 10000]
 MAX_RESULTS = 60
@@ -29,6 +42,7 @@ POI_KEYS = "shop|amenity|tourism|leisure|office|craft|healthcare"
 UNNAMED_OK = {"atm", "parking", "ev_charging", "fuel", "police"}
 
 _cache = TTLCache(ttl_seconds=10 * 60)
+_overpass_down_until = 0.0
 
 
 class PlacesError(Exception):
@@ -83,6 +97,70 @@ async def _run_overpass(client: httpx.AsyncClient, query: str) -> tuple[list[dic
             continue
         return data.get("elements", []), host
     raise PlacesError("All map data servers are busy right now. " + "; ".join(errors))
+
+
+async def _run_photon(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lon: float,
+                      radius: int) -> list[dict]:
+    """Backup provider. Returns Overpass-shaped elements so normalise() works unchanged."""
+    dlat = radius / 111_000
+    dlon = radius / (111_000 * max(math.cos(math.radians(lat)), 0.01))
+    bbox = f"{lon - dlon:.5f},{lat - dlat:.5f},{lon + dlon:.5f},{lat + dlat:.5f}"
+    tags: list[tuple[str, str]] = []
+    terms = [k for k in map(_safe, intent.keywords) if k]
+    if intent.category:
+        _, filters, triggers = CATEGORIES[intent.category]
+        tags = [("osm_tag", f"{key}:{v}") for key, values in filters for v in values.split("|")]
+        terms += [t for t in triggers if t not in terms][:3]   # several words: "pharmacy", "chemist", "medical store"
+    terms = terms[:3] or [_safe(intent.raw)]
+    gate = asyncio.Semaphore(2)   # Photon is a shared free service: keep bursts small
+
+    async def one(term: str):
+        params = [("q", term), ("bbox", bbox), ("limit", "50"), ("lang", "en"), *tags]
+        async with gate:
+            for attempt in range(2):
+                resp = await client.get(PHOTON, params=params, headers={"User-Agent": USER_AGENT}, timeout=12)
+                if resp.status_code != 429 or attempt:
+                    break
+                await asyncio.sleep(1.5)   # asked to slow down: one polite retry
+        resp.raise_for_status()
+        return resp.json().get("features", [])
+
+    results = await asyncio.gather(*(one(t) for t in terms), return_exceptions=True)
+    features = [f for r in results if not isinstance(r, Exception) for f in r]
+    if not features and all(isinstance(r, Exception) for r in results):
+        raise PlacesError("The map data servers are busy right now. Please try again in a minute.")
+
+    kinds = {"N": "node", "W": "way", "R": "relation"}
+    elements, seen = [], set()
+    for f in features:
+        pr = f.get("properties", {})
+        coords = f.get("geometry", {}).get("coordinates") or [None, None]
+        ident = (pr.get("osm_type"), pr.get("osm_id"))
+        if coords[0] is None or ident in seen:
+            continue
+        seen.add(ident)
+        street_tags = {"addr:street": pr.get("street"), "addr:housenumber": pr.get("housenumber"),
+                       "addr:suburb": pr.get("district") or pr.get("locality"), "addr:city": pr.get("city"),
+                       "addr:postcode": pr.get("postcode")}
+        elements.append({
+            "type": kinds.get(pr.get("osm_type"), "node"), "id": pr.get("osm_id"),
+            "lat": coords[1], "lon": coords[0],
+            "tags": {pr.get("osm_key", "amenity"): pr.get("osm_value", ""), "name": pr.get("name"),
+                     **{k: v for k, v in street_tags.items() if v}},
+        })
+    return elements
+
+
+async def _fetch(client: httpx.AsyncClient, intent: SearchIntent, query: str, lat: float, lon: float,
+                 radius: int) -> tuple[list[dict], str]:
+    """Overpass first; Photon when every mirror is down. The breaker stops us re-trying dead mirrors."""
+    global _overpass_down_until
+    if time.monotonic() >= _overpass_down_until:
+        try:
+            return await _run_overpass(client, query)
+        except PlacesError:
+            _overpass_down_until = time.monotonic() + OVERPASS_COOLDOWN_S
+    return await _run_photon(client, intent, lat, lon, radius), "photon.komoot.io, backup"
 
 
 def _address(tags: dict) -> str:
@@ -150,7 +228,7 @@ async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lo
         hit = _cache.get(key)
         if hit is None:
             cached = False
-            elements, host = await _run_overpass(client, query)
+            elements, host = await _fetch(client, intent, query, lat, lon, radius)
             hit = (elements, host)
             _cache.set(key, hit)
         elements, host = hit
@@ -163,6 +241,8 @@ async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lo
                 places.append(p)
         if len(places) >= MIN_RESULTS:
             break
+    if "backup" in host:
+        notices.append(BACKUP_NOTICE)
     if radius != intent.radius_m:
         notices.append(f"Few results within {intent.radius_m / 1000:g} km, so the search was widened to {radius / 1000:g} km.")
 
@@ -187,6 +267,6 @@ async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lo
     return {
         "places": places[:MAX_RESULTS],
         "radius_m": radius,
-        "source": f"OpenStreetMap via Overpass ({host})" + (" · cached" if cached else ""),
+        "source": f"OpenStreetMap via {'Photon' if 'backup' in host else 'Overpass'} ({host})" + (" · cached" if cached else ""),
         "notices": notices,
     }
