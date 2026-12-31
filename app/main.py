@@ -128,7 +128,7 @@ async def process_client_results(body: ClientResults):
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True}
+    return {"ok": True, "llm_configured": intent_mod.llm_enabled()}
 
 
 @app.get("/")

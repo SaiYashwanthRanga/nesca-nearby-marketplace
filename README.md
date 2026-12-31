@@ -25,6 +25,19 @@ Open http://localhost:8001. **No API keys are needed.** `cp .env.example .env` i
 
 Tests (offline, with mocked network): `pip install -r requirements-dev.txt && pytest`
 
+
+## AI layer (optional, `OPENAI_API_KEY`)
+
+With a key set, `app/intent.py` asks gpt-4o-mini to parse the request **first**; the rules
+parser is the free fallback when there is no key or the call fails.
+
+- **Prompt:** generated category catalogue, 8 explicit rules (needs from symptoms, Indian English,
+  typo-corrected place names, OSM tags for places outside the categories), 4 few-shot examples.
+- **Determinism:** strict JSON schema, temperature 0, answers cached per normalised query.
+- **Safety:** model output is untrusted. Categories must be in the enum, OSM tags must match
+  `^[a-z_]{2,30}$` with an allowed key, keywords are cleaned, radius is clamped, "near me" is not a place.
+  `tests/test_llm_intent.py` includes an injection attempt.
+
 ## User journey
 
 1. **Location**: tap *Use my location* (browser GPS), or type an area ("Madhapur, Hyderabad").

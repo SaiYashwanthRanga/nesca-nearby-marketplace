@@ -52,8 +52,8 @@ class PlacesError(Exception):
 
 
 def _safe(word: str) -> str:
-    """Keywords go into an Overpass regex; allow only letters, digits and spaces."""
-    return re.sub(r"[^a-z0-9 ]", "", word.lower()).strip()
+    """Keywords go into an Overpass regex; allow only letters, digits, spaces and "_"."""
+    return re.sub(r"[^a-z0-9 _]", "", word.lower()).strip()
 
 
 def build_query(intent: SearchIntent, lat: float, lon: float, radius: int) -> str:
@@ -62,6 +62,12 @@ def build_query(intent: SearchIntent, lat: float, lon: float, radius: int) -> st
     if intent.category:
         for key, values in CATEGORIES[intent.category][1]:
             selectors.append(f'nwr["{key}"~"^({values})$"]{around};')
+    elif intent.osm_tags:
+        # LLM-chosen tags (validated to [a-z_]) plus a name match on its keywords.
+        for key, value in intent.osm_tags:
+            selectors.append(f'nwr["{key}"="{value}"]{around};')
+        for kw in filter(None, map(_safe, intent.keywords)):
+            selectors.append(f'nwr["name"~"{kw}",i][~"^({POI_KEYS})$"~"."]{around};')
     else:
         for kw in filter(None, map(_safe, intent.keywords or [intent.raw])):
             selectors.append(f'nwr["name"~"{kw}",i][~"^({POI_KEYS})$"~"."]{around};')
@@ -113,6 +119,8 @@ async def _run_photon(client: httpx.AsyncClient, intent: SearchIntent, lat: floa
         _, filters, triggers = CATEGORIES[intent.category]
         tags = [("osm_tag", f"{key}:{v}") for key, values in filters for v in values.split("|")]
         terms += [t for t in triggers if t not in terms][:3]   # several words: "pharmacy", "chemist", "medical store"
+    elif intent.osm_tags:
+        tags = [("osm_tag", f"{key}:{value}") for key, value in intent.osm_tags]
     terms = terms[:3] or [_safe(intent.raw)]
     gate = asyncio.Semaphore(2)   # Photon is a shared free service: keep bursts small
 
@@ -251,7 +259,7 @@ def finish(intent: SearchIntent, places: list[dict], radius: int, source: str, n
 
     # Category search with extra words ("biryani", "apollo"): prefer exact matches, fall back softly.
     kws = [k for k in map(_safe, intent.keywords) if k]
-    if intent.category and kws:
+    if (intent.category or intent.osm_tags) and kws:
         matching = [p for p in places if _matches_keywords(p, kws)]
         if matching:
             places = matching
