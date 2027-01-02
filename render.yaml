@@ -4,11 +4,13 @@ services:
     name: nesca-nearby-marketplace
     runtime: python
     plan: free
-    buildCommand: pip install -r requirements.txt
+    buildCommand: pip install -r requirements.txt && python -m app.localdata
     startCommand: uvicorn app.main:app --host 0.0.0.0 --port $PORT
     healthCheckPath: /api/health
     envVars:
       - key: APP_USER_AGENT
         value: NescaNearbyPrototype/0.1
+      - key: LLM_DAILY_BUDGET_USD
+        value: "0.10"
       - key: OPENAI_API_KEY
         sync: false

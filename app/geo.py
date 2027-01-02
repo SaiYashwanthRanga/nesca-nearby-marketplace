@@ -1,16 +1,16 @@
-"""Geocoding via OpenStreetMap Nominatim.
+"""Geocoding: our offline list of Indian areas and landmarks first, OpenStreetMap Nominatim for the rest.
 
 Nominatim usage policy: max 1 request/second, a real User-Agent, cache results.
 We enforce all three here so the app stays a polite client.
 """
 
 import asyncio
-import math
 import os
 import time
 
 import httpx
 
+from . import localdata
 from .cache import TTLCache
 
 NOMINATIM = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org")
@@ -49,6 +49,8 @@ async def _throttled_get(client: httpx.AsyncClient, path: str, params: dict) -> 
 
 async def geocode(client: httpx.AsyncClient, text: str, bias: tuple[float, float] | None = None) -> dict:
     """Place name -> {lat, lon, label}. Bias toward the user's area when we know it."""
+    if (offline := localdata.geocode(text, bias)) is not None:
+        return offline
     key = f"fwd:{text.strip().lower()}:{bias and (round(bias[0], 1), round(bias[1], 1))}"
     if (hit := _cache.get(key)) is not None:
         return hit
@@ -72,6 +74,8 @@ async def geocode(client: httpx.AsyncClient, text: str, bias: tuple[float, float
 
 async def reverse(client: httpx.AsyncClient, lat: float, lon: float) -> str:
     """Coordinates -> short human label. Falls back to coordinates on failure."""
+    if (offline := localdata.reverse(lat, lon)) is not None:
+        return offline
     key = f"rev:{round(lat, 3)}:{round(lon, 3)}"
     if (hit := _cache.get(key)) is not None:
         return hit
@@ -84,11 +88,3 @@ async def reverse(client: httpx.AsyncClient, lat: float, lon: float) -> str:
         return f"{lat:.4f}, {lon:.4f}"
     _cache.set(key, label)
     return label
-
-
-def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
-    r = 6371000
-    p1, p2 = math.radians(lat1), math.radians(lat2)
-    dp, dl = p2 - p1, math.radians(lon2 - lon1)
-    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
-    return 2 * r * math.asin(math.sqrt(a))

@@ -3,18 +3,21 @@
 Run:  uvicorn app.main:app --reload --port 8001
 """
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from . import (
-    env,  # noqa: F401  (must load .env before the modules below read it)
+    assist,
     geo,
+    llm,
+    localdata,
     places,
 )
 from . import intent as intent_mod
@@ -26,6 +29,7 @@ STATIC = Path(__file__).resolve().parent.parent / "static"
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # One pooled client for every outbound call (keeps connections warm).
+    await asyncio.to_thread(localdata.ensure)       # unpacks the place index on the very first start
     app.state.http = httpx.AsyncClient(follow_redirects=True)
     yield
     await app.state.http.aclose()
@@ -38,13 +42,39 @@ def error(status: int, message: str) -> JSONResponse:
     return JSONResponse({"error": message}, status_code=status)
 
 
+def visitor(request: Request) -> str:
+    """Who is asking, for rate limiting only. Render puts the real address in X-Forwarded-For."""
+    forwarded = request.headers.get("x-forwarded-for", "").split(",")[0].strip()
+    return forwarded or (request.client.host if request.client else "unknown")
+
+
+@app.get("/api/suggest")
+def suggest(q: str = Query(..., min_length=2, max_length=60),
+            lat: float | None = Query(None, ge=-90, le=90), lon: float | None = Query(None, ge=-180, le=180)):
+    """Type-ahead: categories and real place names. Free, so it may run on every keystroke."""
+    text = q.lower().strip()
+    cats = [{"key": k, "label": v[0]} for k, v in CATEGORIES.items()
+            if any(w.startswith(text) for w in [*v[0].lower().split(), *v[2]])]
+    return {"categories": cats[:3], "places": localdata.suggest(text, lat, lon) if len(text) > 2 else []}
+
+
+@app.get("/api/usage")
+async def usage():
+    return llm.usage()
+
+
 @app.get("/api/categories")
 async def categories():
     return [{"key": k, "label": v[0]} for k, v in CATEGORIES.items()]
 
 
+@app.get("/api/cities")
+async def cities():
+    return localdata.metros()
+
+
 @app.get("/api/geocode")
-async def geocode(q: str = Query(..., min_length=2, max_length=120),
+async def geocode_route(q: str = Query(..., min_length=2, max_length=120),
                   lat: float | None = None, lon: float | None = None):
     try:
         return await geo.geocode(app.state.http, q, (lat, lon) if lat is not None and lon is not None else None)
@@ -61,15 +91,17 @@ async def reverse(lat: float = Query(..., ge=-90, le=90), lon: float = Query(...
 
 
 @app.get("/api/search")
-async def search(q: str = Query(..., min_length=1, max_length=160),
+async def search(request: Request, q: str = Query(..., min_length=1, max_length=160),
                  lat: float | None = Query(None, ge=-90, le=90),
                  lon: float | None = Query(None, ge=-180, le=180),
                  category: str | None = None,
                  resolved_place: str | None = Query(None, max_length=200)):
     client = app.state.http
-    parsed = await intent_mod.parse(q, client)
+    parsed = await intent_mod.parse(q, client, lat, lon, visitor(request))
     if category in CATEGORIES:          # a chip was tapped: trust it over the text
-        parsed.category = category
+        parsed = intent_mod.SearchIntent(raw=q, category=category, open_now=parsed.open_now, only_24_7=parsed.only_24_7)
+    if parsed.unclear:
+        return error(422, "I can help you find places nearby. Try “chemist open now” or “somewhere to fix my phone”.")
 
     center = None
     if parsed.place and resolved_place and lat is not None and lon is not None:
@@ -97,7 +129,19 @@ async def search(q: str = Query(..., min_length=1, max_length=160),
                              "client_fallback": {"steps": exc.steps, "mirrors": places.PUBLIC_MIRRORS}}, status_code=503)
     except places.PlacesError as exc:
         return error(503, str(exc))
-    return {"intent": parsed.to_dict(), "center": center, **result}
+    return {"intent": parsed.to_dict(), "center": center, "can_pick": llm.enabled(), **result}
+
+
+@app.get("/api/picks")
+async def picks(request: Request, q: str = Query(..., min_length=1, max_length=160), lat: float = Query(..., ge=-90, le=90),
+                lon: float = Query(..., ge=-180, le=180), category: str | None = None,
+                resolved_place: str | None = Query(None, max_length=200)):
+    """The AI's shortlist. It repeats the search itself, so the facts never come from the browser."""
+    found = await search(request, q, lat, lon, category, resolved_place)
+    if isinstance(found, JSONResponse):
+        return found
+    best = await assist.pick(app.state.http, q, found["places"], visitor(request))
+    return best or error(503, "AI suggestions are resting right now. The list is already sorted by best match.")
 
 
 class ClientResults(BaseModel):
@@ -114,7 +158,7 @@ class ClientResults(BaseModel):
 @app.post("/api/search/process")
 async def process_client_results(body: ClientResults):
     """Second half of the browser fallback: same pipeline as /api/search, on elements the browser fetched."""
-    parsed = await intent_mod.parse(body.q, app.state.http)
+    parsed = await intent_mod.parse(body.q, app.state.http, body.lat, body.lon)
     if body.category in CATEGORIES:
         parsed.category = body.category
     if body.radius not in {s["radius"] for s in places.plan(parsed, body.lat, body.lon)}:
@@ -128,7 +172,7 @@ async def process_client_results(body: ClientResults):
 
 @app.get("/api/health")
 async def health():
-    return {"ok": True, "llm_configured": intent_mod.llm_enabled()}
+    return {"ok": True, "llm_configured": llm.enabled(), "place_index": bool(localdata.metros())}
 
 
 @app.get("/")

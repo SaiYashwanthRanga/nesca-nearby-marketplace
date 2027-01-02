@@ -4,48 +4,53 @@
 "24 hour pharmacy in Banjara Hills" -> category=pharmacy, place="Banjara Hills", only_24_7
 "biryani within 3 km"             -> category=restaurant, keywords=["biryani"], radius=3000
 
-If OPENAI_API_KEY is set, an LLM (gpt-4o-mini, strict JSON schema, few-shot
-prompt) parses first; its output is validated against the same category list
-and a safe OSM tag pattern, so it can never produce a search the backend can't
-run. The rules parser is the free, instant fallback when there is no key, the
-call fails or times out.
+Cheapest step that can answer wins:
+  1. rules (free, instant) when they account for every word of the request
+  2. the answer cache (free): someone already asked this
+  3. the LLM, for typos, other languages, symptoms and situations ("my tooth is paining")
+The LLM's output is validated against the same category list, so it can never
+produce a search the backend can't run. If it is off, over budget or down, the
+rules answer takes over.
 """
 
+import difflib
 import json
-import os
 import re
 from dataclasses import dataclass, field
 
 import httpx
 
+from . import llm, localdata
+
 # category -> (label, OSM tag filters, trigger words)
 # Tag filters are (key, value-regex) pairs that become Overpass selectors.
 CATEGORIES: dict[str, tuple[str, list[tuple[str, str]], list[str]]] = {
     "pharmacy": ("Pharmacies", [("amenity", "pharmacy"), ("shop", "chemist")],
-                 ["pharmacy", "pharmacies", "chemist", "medical store", "medical shop", "medicine", "drugstore"]),
+                 ["pharmacy", "pharmacies", "chemist", "medical store", "medical shop", "medicine", "drugstore", "medicines", "tablets"]),
     "hospital": ("Hospitals & clinics", [("amenity", "hospital|clinic|doctors")],
-                 ["hospital", "clinic", "doctor", "emergency", "health", "physician"]),
-    "dentist": ("Dentists", [("amenity", "dentist")], ["dentist", "dental", "teeth"]),
-    "atm": ("ATMs", [("amenity", "atm")], ["atm", "cash machine", "withdraw cash"]),
+                 ["hospital", "clinic", "doctor", "emergency", "health", "physician", "fever", "injury"]),
+    "dentist": ("Dentists", [("amenity", "dentist")], ["dentist", "dental", "teeth", "toothache", "tooth pain"]),
+    "atm": ("ATMs", [("amenity", "atm")], ["atm", "cash machine", "withdraw cash", "need cash", "withdraw money"]),
     "bank": ("Banks", [("amenity", "bank")], ["bank"]),
     "grocery": ("Groceries", [("shop", "supermarket|convenience|greengrocer|grocery")],
                 ["grocery", "groceries", "supermarket", "kirana", "vegetables", "general store", "convenience"]),
     "restaurant": ("Restaurants", [("amenity", "restaurant|fast_food|food_court")],
-                   ["restaurant", "food", "eat", "dinner", "lunch", "biryani", "pizza", "burger", "dosa", "meals"]),
+                   ["restaurant", "food", "eat", "dinner", "lunch", "biryani", "pizza", "burger", "dosa", "meals",
+                    "hungry", "tiffin", "breakfast", "dhaba"]),
     "cafe": ("Cafés", [("amenity", "cafe")], ["cafe", "café", "coffee", "tea"]),
     "bakery": ("Bakeries", [("shop", "bakery|pastry")], ["bakery", "bakeries", "cake", "bread"]),
-    "fuel": ("Fuel stations", [("amenity", "fuel")], ["petrol", "fuel", "gas station", "diesel", "bunk"]),
+    "fuel": ("Fuel stations", [("amenity", "fuel")], ["petrol", "fuel", "gas station", "diesel", "bunk", "petrol station", "fuel station"]),
     "ev_charging": ("EV charging", [("amenity", "charging_station")], ["ev charging", "charging station", "charger"]),
     "hotel": ("Hotels & stays", [("tourism", "hotel|guest_house|hostel")], ["hotel", "stay", "lodge", "hostel", "guest house"]),
     "gym": ("Gyms", [("leisure", "fitness_centre|sports_centre")], ["gym", "fitness", "workout"]),
-    "salon": ("Salons", [("shop", "hairdresser|beauty")], ["salon", "haircut", "barber", "beauty parlour", "parlor", "spa"]),
+    "salon": ("Salons", [("shop", "hairdresser|beauty")], ["salon", "haircut", "barber", "hair cut", "beauty parlour", "parlor", "spa"]),
     "car_repair": ("Vehicle repair", [("shop", "car_repair|motorcycle_repair|tyres")],
-                   ["mechanic", "car repair", "bike repair", "garage", "puncture", "tyre"]),
+                   ["mechanic", "car repair", "bike repair", "garage", "puncture", "tyre", "bike service", "car service"]),
     "vet": ("Vets & pet shops", [("amenity", "veterinary"), ("shop", "pet")], ["vet", "veterinary", "pet"]),
     "mobile": ("Mobile & electronics", [("shop", "mobile_phone|electronics|computer")],
                ["mobile shop", "phone repair", "electronics", "laptop", "computer shop"]),
     "clothes": ("Clothing", [("shop", "clothes|tailor|shoes")], ["clothes", "clothing", "tailor", "shoes", "boutique"]),
-    "hardware": ("Hardware", [("shop", "hardware|doityourself|paint")], ["hardware", "plumber", "electrician", "paint"]),
+    "hardware": ("Hardware", [("shop", "hardware|doityourself|paint")], ["hardware", "paint", "plumbing material"]),
     "laundry": ("Laundry", [("shop", "laundry|dry_cleaning")], ["laundry", "dry clean", "ironing"]),
     "books": ("Books & stationery", [("shop", "books|stationery")], ["book", "stationery", "xerox", "printing"]),
     "optician": ("Opticians", [("shop", "optician")], ["optician", "spectacles", "glasses", "eye"]),
@@ -53,7 +58,7 @@ CATEGORIES: dict[str, tuple[str, list[tuple[str, str]], list[str]]] = {
                ["school", "college", "university"]),
     "worship": ("Places of worship", [("amenity", "place_of_worship")], ["temple", "mosque", "church", "gurudwara"]),
     "park": ("Parks", [("leisure", "park|garden|playground")], ["park", "garden", "playground"]),
-    "police": ("Police", [("amenity", "police")], ["police"]),
+    "police": ("Police", [("amenity", "police")], ["police", "police station"]),
     "parking": ("Parking", [("amenity", "parking")], ["parking"]),
     "cinema": ("Cinemas", [("amenity", "cinema")], ["cinema", "movie", "theatre", "theater"]),
 }
@@ -61,7 +66,11 @@ CATEGORIES: dict[str, tuple[str, list[tuple[str, str]], list[str]]] = {
 # Words that carry no search meaning on their own.
 FILLER = {"near", "me", "nearby", "around", "close", "closest", "nearest", "to", "the", "a", "an",
           "find", "show", "best", "good", "open", "now", "please", "i", "need", "want", "looking",
-          "for", "some", "any", "in", "at", "within", "km", "kms", "m", "hour", "hours", "24", "24x7", "24/7"}
+          "for", "some", "any", "in", "at", "within", "km", "kms", "m", "hour", "hours", "24", "24x7", "24/7",
+          "my", "is", "are", "there", "where", "can", "get", "buy", "of", "on", "and", "or", "with", "from", "by", "it",
+          "shop", "shops", "store", "stores", "place", "places", "service", "services", "centre", "center",
+          "take", "family", "kids", "parents", "which", "what", "have", "has", "am", "im", "we", "us", "here", "area", "local", "top", "go",
+          "all", "night", "late", "right", "currently", "today", "help", "search", "give", "list", "near by", "round", "clock"}
 
 DEFAULT_RADIUS_M = 2000
 MAX_RADIUS_M = 15000
@@ -79,18 +88,27 @@ class SearchIntent:
     parser: str = "rules"
     osm_tags: list[tuple[str, str]] = field(default_factory=list)  # LLM-chosen tags when no category fits
     custom_label: str | None = None
+    open_now: bool = False
+    also: list[str] = field(default_factory=list)        # other needs in the same request ("... and an ATM")
+    emergency: str | None = None         # medical | fire | police
+    unclear: bool = False                # not a request for a place at all ("hello")
+    leftover: list[str] = field(default_factory=list)    # words the rules could not explain
 
     @property
     def label(self) -> str:
         if self.category:
             return CATEGORIES[self.category][0]
-        return self.custom_label or " ".join(self.keywords) or self.raw
+        if self.custom_label and self.custom_label.lower() != "unclear request":
+            return self.custom_label
+        return " ".join(self.keywords) or self.raw
 
     def to_dict(self) -> dict:
         return {
             "raw": self.raw, "category": self.category, "label": self.label,
             "keywords": self.keywords, "place": self.place, "radius_m": self.radius_m,
             "only_24_7": self.only_24_7, "parser": self.parser,
+            "open_now": self.open_now, "emergency": self.emergency,
+            "also": [{"key": k, "label": CATEGORIES[k][0]} for k in self.also],
         }
 
 
@@ -109,10 +127,41 @@ def _match_category(text: str) -> tuple[str | None, str | None]:
     return best, best_word or None
 
 
+# Life-threatening situations: matched by rules only. Never wait on, or pay for, a model here.
+EMERGENCY = [
+    ("medical", r"chest pain|heart attack|stroke|unconscious|not breathing|can'?t breathe|bleeding|ambulance|suicid|"
+                r"poison|snake ?bite|seizure|overdose|accident|labou?r pain|emergency"),
+    ("fire", r"(house|building|shop|kitchen|car) (is )?on fire|fire (accident|brigade|station)|gas leak"),
+    ("police", r"robbed|robbery|stolen|theft|being followed|assault|harass|kidnap|attacked"),
+]
+
+
+GREETING = re.compile(r"^(hi+|hello|hey|test|testing|thanks?( you)?|ok(ay)?|namaste|good (morning|evening)|"
+                      r"who are you|how are you|what can you do)[\s!.?]*$", re.I)
+
+
+def emergency_in(text: str) -> str | None:
+    return next((kind for kind, pattern in EMERGENCY if re.search(rf"\b(?:{pattern})", text.lower())), None)
+
+
+_TRIGGER_WORDS = {w for _, _, ts in CATEGORIES.values() for t in ts for w in t.split() if len(w) >= 5}
+
+
+def _fix_typos(text: str) -> str:
+    """"pharmcy" -> "pharmacy". Strict, so that brand names are left alone."""
+    def fix(m):
+        w = m.group(0)
+        if len(w) < 6 or w in FILLER or w in _TRIGGER_WORDS or w.rstrip("s") in _TRIGGER_WORDS:
+            return w
+        close = difflib.get_close_matches(w, _TRIGGER_WORDS, 1, 0.87)
+        return close[0] if close and close[0][0] == w[0] else w
+    return re.sub(r"[a-z]+", fix, text)
+
+
 def parse_rules(query: str) -> SearchIntent:
     raw = query.strip()
     text = raw.lower()
-    intent = SearchIntent(raw=raw)
+    intent = SearchIntent(raw=raw, emergency=emergency_in(raw), unclear=bool(GREETING.match(raw)))
 
     m = re.search(r"(?:within|under|in)?\s*(\d+(?:\.\d+)?)\s*(km|kms|kilometers?|m|meters?|metres?)\b", text)
     if m:
@@ -131,17 +180,52 @@ def parse_rules(query: str) -> SearchIntent:
         intent.place = raw[m.start(1):m.end(1)].strip(" ,.")
         text = text[: m.start()]
 
-    intent.category, _ = _match_category(text)
+    if re.search(r"\bopen (right )?now\b|\bcurrently open\b|\bstill open\b", text):
+        intent.open_now = True
+    text = _fix_typos(text)
+    parts = [c for c in (_match_category(p)[0] for p in re.split(r"\band\b|\bthen\b|,|&|\+", text)) if c]
+    parts = list(dict.fromkeys(parts))
+    if len(parts) > 1:                  # "pharmacy and atm": two searches, no LLM needed
+        intent.category, intent.also = parts[0], parts[1:3]
+    else:
+        intent.category, _ = _match_category(text)
     generic = set()
     if intent.category:
         for trig in CATEGORIES[intent.category][2]:
             if trig not in SPECIFIC_TRIGGERS:
                 generic.update(trig.split())
     words = re.findall(r"[a-z0-9&'-]+", text)
-    intent.keywords = [w for w in words
+    for key in intent.also:
+        generic.update(w for trig in CATEGORIES[key][2] for w in trig.split())
+    intent.leftover = [w for w in words
                        if len(w) > 1 and w not in FILLER and w not in generic
-                       and w.removesuffix("s") not in generic and w.removesuffix("es") not in generic][:3]
+                       and w.removesuffix("s") not in generic and w.removesuffix("es") not in generic]
+    intent.keywords = intent.leftover[:3]
+    if intent.emergency:                # show the right help straight away, without name filters
+        intent.category = "hospital" if intent.emergency == "medical" else "police"
+        intent.keywords, intent.leftover, intent.also = [], [], []
     return intent
+
+
+def rules_suffice(i: SearchIntent, lat: float | None, lon: float | None) -> bool:
+    """True when the free parser explained every word, so paying for the LLM would add nothing."""
+    if i.emergency or i.unclear:
+        return True
+    if not i.raw.isascii():             # Hindi, Telugu, Tamil...: the rules only read English
+        return False
+    here = (lat, lon) if lat is not None and lon is not None else None
+    if i.place:
+        spot = localdata.geocode(i.place, here)
+        if not spot:
+            return False
+        here = (spot["lat"], spot["lon"])
+    if not i.category and re.match(r"(what|who|why|how|when)\b", i.raw.lower()):
+        return False                    # a question, not a place name
+    unexplained = [w for w in i.leftover if w not in SPECIFIC_TRIGGERS]
+    if not unexplained:
+        return bool(i.category)
+    # "apollo pharmacy", "ikea", "mattress shop": real names or place types in our own index.
+    return len(unexplained) <= 2 and here is not None and localdata.known_words(i.leftover, i.category, *here)
 
 
 # ---------------------------------------------------------------- LLM parser
@@ -156,7 +240,7 @@ _TAG_VALUE = re.compile(r"^[a-z_]{2,30}$")
 
 
 def _catalogue() -> str:
-    return "\n".join(f"- {key}: {label} (e.g. {', '.join(triggers[:5])})"
+    return "\n".join(f"- {key}: {label} (e.g. {', '.join(triggers[:3])})"
                       for key, (label, _, triggers) in CATEGORIES.items())
 
 
@@ -167,9 +251,9 @@ Categories you may choose (use the key):
 {_catalogue()}
 
 Rules:
-1. category: the key that best serves the user's real need, or null if none truly fits.
+1. category: the key that best serves the user's real need (the first one they mention), or null if none truly fits.
    Infer the need from symptoms or situations: "toothache" -> dentist, "fever" -> hospital,
-   "flat tyre" -> car_repair, "need cash" -> atm, "hungry" -> restaurant.
+   "flat tyre" -> car_repair, "need cash" -> atm, "hungry" or "dinner with parents" -> restaurant.
    Understand typos, Indian English and Hinglish: "medical shop"/"dawakhana" -> pharmacy,
    "petrol bunk" -> fuel, "kirana" -> grocery, "tiffin centre"/"mess"/"dhaba" -> restaurant.
 2. osm_tags: only when category is null. Up to 3 real OSM tags that describe the place,
@@ -178,30 +262,35 @@ Rules:
 3. keywords: words that should appear in a place's NAME or cuisine to be a good match:
    a brand ("apollo", "dmart", "starbucks"), a dish or cuisine ("biryani", "south indian" -> "south_indian"),
    or the thing itself when category is null ("mattress"). Lowercase, correctly spelled, max 3.
-   Never include generic words like "shop", "store", "near", "best", "good", "open".
+   Never include who it is for or the occasion ("kids", "parents", "birthday"), or
+   generic words like "shop", "place", "near", "best", "open".
 4. place: a neighbourhood, landmark or city the user explicitly names, spelled correctly
    ("banjra hils" -> "Banjara Hills"). "near me", "nearby", "around here" -> null.
 5. radius_km: only if the user states a distance ("within 3 km" -> 3, "500 m" -> 0.5). "walking distance" -> 1. Else null.
 6. only_24_7: true only for "24 hours", "24/7", "all night", "late night", "open now at 3am" and similar.
 7. label: 2-4 word plural title for what is being searched, e.g. "Biryani restaurants", "Mattress shops".
-8. If the request is not a search for a place (e.g. "hello", "what is AI"), return category null,
+8. also: up to 2 extra category keys when the user clearly needs several different things
+   ("medicine and then cash" -> category pharmacy, also ["atm"]; "plan a movie date" -> cinema, ["restaurant"]). Else [].
+9. open_now: true if they want somewhere open at this moment.
+10. The request may be in any language or script. Write keywords, place and label in English.
+11. If the request is not a search for a place (e.g. "hello", "what is AI"), return category null,
    osm_tags [], keywords [], label "Unclear request".
 """
 
 FEW_SHOT = [
     ("pharmcy open all nite in banjra hils",
      {"category": "pharmacy", "osm_tags": [], "keywords": [], "place": "Banjara Hills", "radius_km": None,
-      "only_24_7": True, "label": "24/7 pharmacies"}),
+      "only_24_7": True, "open_now": False, "also": [], "label": "24/7 pharmacies"}),
     ("my tooth is paining badly",
      {"category": "dentist", "osm_tags": [], "keywords": [], "place": None, "radius_km": None,
-      "only_24_7": False, "label": "Dentists"}),
+      "only_24_7": False, "open_now": False, "also": [], "label": "Dentists"}),
     ("good hyderabadi biryani within 3km",
      {"category": "restaurant", "osm_tags": [], "keywords": ["biryani"], "place": None, "radius_km": 3,
-      "only_24_7": False, "label": "Biryani restaurants"}),
+      "only_24_7": False, "open_now": False, "also": [], "label": "Biryani restaurants"}),
     ("where can i buy a mattress near Kukatpally",
      {"category": None, "osm_tags": [{"key": "shop", "value": "bed"}, {"key": "shop", "value": "furniture"}],
       "keywords": ["mattress"], "place": "Kukatpally", "radius_km": None, "only_24_7": False,
-      "label": "Mattress shops"}),
+      "open_now": False, "also": [], "label": "Mattress shops"}),
 ]
 
 LLM_SCHEMA = {
@@ -220,14 +309,13 @@ LLM_SCHEMA = {
             "place": {"type": ["string", "null"]},
             "radius_km": {"type": ["number", "null"]},
             "only_24_7": {"type": "boolean"},
+            "open_now": {"type": "boolean"},
+            "also": {"type": "array", "items": {"type": "string", "enum": [*CATEGORIES.keys()]}},
             "label": {"type": "string"},
         },
-        "required": ["category", "osm_tags", "keywords", "place", "radius_km", "only_24_7", "label"],
+        "required": ["category", "osm_tags", "keywords", "place", "radius_km", "only_24_7", "open_now", "also", "label"],
     },
 }
-
-_llm_cache: dict[str, SearchIntent] = {}
-
 
 def _messages(query: str) -> list[dict]:
     msgs = [{"role": "system", "content": SYSTEM_PROMPT}]
@@ -254,6 +342,8 @@ def intent_from_llm(query: str, data: dict) -> SearchIntent:
         place = None
     intent = SearchIntent(raw=query, category=category, keywords=keywords[:3], place=place,
                           osm_tags=tags[:3], only_24_7=bool(data.get("only_24_7")), parser="llm",
+                          open_now=bool(data.get("open_now")),
+                          also=[k for k in dict.fromkeys(data.get("also") or []) if k in CATEGORIES and k != category][:2],
                           custom_label=None if category else (str(data.get("label") or "")[:40] or None))
     radius = data.get("radius_km")
     if isinstance(radius, (int, float)) and radius > 0:
@@ -262,47 +352,33 @@ def intent_from_llm(query: str, data: dict) -> SearchIntent:
     return intent
 
 
-async def parse_llm(query: str, client: httpx.AsyncClient) -> SearchIntent | None:
-    """Ask the model for a structured intent. Returns None on any failure (the rules take over)."""
-    key = os.getenv("OPENAI_API_KEY")
-    if not key:
-        return None
-    cache_key = " ".join(query.lower().split())
-    if cache_key in _llm_cache:
-        return _llm_cache[cache_key]
-    try:
-        resp = await client.post(
-            "https://api.openai.com/v1/chat/completions",
-            headers={"Authorization": f"Bearer {key}"},
-            timeout=8,
-            json={
-                "model": os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
-                "temperature": 0,
-                "response_format": {"type": "json_schema", "json_schema": LLM_SCHEMA},
-                "messages": _messages(query),
-            },
-        )
-        resp.raise_for_status()
-        data = json.loads(resp.json()["choices"][0]["message"]["content"])
-    except Exception:
-        return None
-    intent = intent_from_llm(query, data)
-    if len(_llm_cache) > 500:
-        _llm_cache.clear()
-    _llm_cache[cache_key] = intent
-    return intent
-
-
-def llm_enabled() -> bool:
-    return bool(os.getenv("OPENAI_API_KEY"))
-
-
-async def parse(query: str, client: httpx.AsyncClient) -> SearchIntent:
-    """LLM first when configured (it understands people); rules as the instant, free fallback."""
-    llm = await parse_llm(query, client)
-    if llm and (llm.category or llm.keywords or llm.osm_tags):
-        return llm
+async def parse(query: str, client: httpx.AsyncClient, lat: float | None = None, lon: float | None = None,
+                visitor: str = "local") -> SearchIntent:
+    """Rules, then cache, then LLM. See the module docstring."""
     rules = parse_rules(query)
-    if llm and llm.place and not rules.place:   # keep a corrected place name even if the rest was unclear
-        rules.place = llm.place
+    if not rules.emergency and len(query.split()) > 2 and localdata.is_name(query, lat, lon):
+        llm.answered["rules"] += 1      # a full business name, e.g. a tapped suggestion
+        return SearchIntent(raw=query, keywords=re.findall(r"[a-z0-9]+", query.lower()), custom_label=query.strip())
+    if rules_suffice(rules, lat, lon):
+        llm.answered["rules"] += 1
+        return rules
+    data, via = await llm.ask(client, f"intent3:{llm.normalise(query)}", _messages(query), LLM_SCHEMA, visitor=visitor)
+    try:
+        smart = intent_from_llm(query, data) if data else None
+    except (AttributeError, TypeError, KeyError):       # JSON of the wrong shape
+        smart = None
+    if smart and (smart.category or smart.keywords or smart.osm_tags):
+        smart.parser = "cache" if via == "cache" else "llm"
+        llm.answered[smart.parser] += 1
+        return smart
+    llm.answered["rules"] += 1
+    if rules.category and rules.leftover:       # don't filter by words that match nothing ("take parents")
+        here = (lat, lon) if lat is not None and lon is not None else None
+        rules.keywords = [w for w in rules.keywords if w in SPECIFIC_TRIGGERS
+                          or (here and localdata.known_words([w], rules.category, *here))]
+    if smart:
+        if not rules.category and not rules.place:
+            rules.unclear = True            # the model read it and found no place to look for
+        if smart.place and not rules.place:     # keep a corrected place name even if the rest was unclear
+            rules.place = smart.place
     return rules

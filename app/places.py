@@ -1,4 +1,8 @@
-"""Live nearby places from OpenStreetMap via the Overpass API.
+"""Nearby places: our own index first (localdata.py), live OpenStreetMap for everywhere else.
+
+Inside the seven indexed metros a search never leaves the server. Outside them
+it goes to the live OpenStreetMap servers described below.
+
 
 Why Overpass: it is free, needs no API key or billing account, returns real
 crowd-maintained business data worldwide, and its terms allow this use.
@@ -17,11 +21,14 @@ import math
 import os
 import re
 import time
+from dataclasses import replace
 
 import httpx
 
+from . import hours, localdata
 from .cache import TTLCache
-from .geo import USER_AGENT, haversine_m
+from .distance import haversine_m
+from .geo import USER_AGENT
 from .intent import CATEGORIES, SearchIntent
 
 PUBLIC_MIRRORS = [
@@ -33,6 +40,8 @@ PUBLIC_MIRRORS = [
 MIRRORS = [m.strip() for m in os.getenv("OVERPASS_MIRRORS", ",".join(PUBLIC_MIRRORS)).split(",") if m.strip()]
 
 PHOTON = os.getenv("PHOTON_URL", "https://photon.komoot.io/api/")
+MIRROR_TIMEOUT_S = 8
+HEDGE_AFTER_S = 2.5
 OVERPASS_COOLDOWN_S = 60   # after every mirror fails, skip Overpass for a minute (circuit breaker)
 BACKUP_NOTICE = ("The main map servers are busy, so these results come from a backup search. "
                  "Places whose names don't mention what you searched for may be missing.")
@@ -78,32 +87,38 @@ def build_query(intent: SearchIntent, lat: float, lon: float, radius: int) -> st
     return f"[out:json][timeout:20];\n(\n  {body}\n);\nout center tags {MAX_RESULTS * 3};"
 
 
-async def _run_overpass(client: httpx.AsyncClient, query: str) -> tuple[list[dict], str]:
-    """Try each mirror in turn. Returns (elements, mirror_host)."""
-    errors = []
-    for url in MIRRORS:
-        host = httpx.URL(url).host
-        try:
-            resp = await client.post(url, data={"data": query}, headers={"User-Agent": USER_AGENT}, timeout=25)
-        except httpx.HTTPError as exc:
-            errors.append(f"{host}: {exc.__class__.__name__}")
-            continue
-        if resp.status_code in (429, 502, 503, 504):
-            errors.append(f"{host}: HTTP {resp.status_code} (busy or rate-limited)")
-            continue
+async def _ask_mirror(client: httpx.AsyncClient, url: str, query: str) -> tuple[list[dict], str]:
+    host = httpx.URL(url).host
+    try:
+        resp = await client.post(url, data={"data": query}, headers={"User-Agent": USER_AGENT}, timeout=MIRROR_TIMEOUT_S)
         if resp.status_code != 200:
-            errors.append(f"{host}: HTTP {resp.status_code}")
-            continue
-        try:
-            data = resp.json()
-        except ValueError:
-            errors.append(f"{host}: non-JSON response")
-            continue
-        remark = data.get("remark", "")
-        if "runtime error" in remark and not data.get("elements"):
-            errors.append(f"{host}: {remark[:80]}")
-            continue
-        return data.get("elements", []), host
+            raise PlacesError(f"{host}: HTTP {resp.status_code}")
+        data = resp.json()
+    except httpx.HTTPError as exc:
+        raise PlacesError(f"{host}: {exc.__class__.__name__}") from exc
+    except ValueError as exc:
+        raise PlacesError(f"{host}: non-JSON response") from exc
+    if "runtime error" in data.get("remark", "") and not data.get("elements"):
+        raise PlacesError(f"{host}: {data['remark'][:80]}")
+    return data.get("elements", []), host
+
+
+async def _run_overpass(client: httpx.AsyncClient, query: str) -> tuple[list[dict], str]:
+    """First good answer wins. The next mirror starts when one fails, or is still silent after a few seconds."""
+    errors, queue, running = [], list(MIRRORS), set()
+    try:
+        while queue or running:
+            if queue:
+                running.add(asyncio.create_task(_ask_mirror(client, queue.pop(0), query)))
+            done, running = await asyncio.wait(running, timeout=HEDGE_AFTER_S if queue else None,
+                                               return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                if task.exception() is None:
+                    return task.result()
+                errors.append(str(task.exception()))
+    finally:
+        for task in running:
+            task.cancel()
     raise PlacesError("All map data servers are busy right now. " + "; ".join(errors))
 
 
@@ -212,7 +227,8 @@ def normalise(el: dict, lat: float, lon: float, category: str | None) -> dict | 
         "opening_hours": hours,
         "is_24_7": hours == "24/7",
         "cuisine": tags.get("cuisine"),
-        "osm_url": f"https://www.openstreetmap.org/{el['type']}/{el['id']}",
+        "confidence": None,
+        "more_url": f"https://www.openstreetmap.org/{el['type']}/{el['id']}",
         "directions_url": f"https://www.google.com/maps/dir/?api=1&destination={plat},{plon}",
     }
 
@@ -251,6 +267,60 @@ def collect(elements: list, lat: float, lon: float, category: str | None) -> lis
     return out
 
 
+HOSPITAL = re.compile(r"hospital|emergency|trauma|medical (college|centre|center)|institute of medical", re.I)
+SPECIALIST = re.compile(r"\b(hair|skin|laser|cosmetic|aesthetic|ivf|fertility|eye|dental|ayurved\w*|homeo\w*|physio\w*|"
+                        r"slimming|transplant|piles|maternity|child\w*|ent|blood|spine|knee|ortho\w*|cancer|"
+                        r"urology|nursing college|imaging)\b", re.I)
+
+
+def rank(p: dict) -> float:
+    """Best match = near, but a well-verified place with a phone beats a doubtful listing a few steps closer."""
+    score = p["distance_m"]
+    if p.get("confidence") is not None:
+        score += (100 - p["confidence"]) * 14
+    if not p["phone"]:
+        score += 120
+    if not re.search("salon|spa|beauty|barber", p["kind"]) and re.search(r"\b(hair|skin|laser|cosmetic|ivf)\b", p["name"], re.I):
+        score += 1500               # mis-filed beauty clinics should not outrank hospitals
+    status = p.get("open_status")
+    return score + (0 if not status else -250 if status["open"] else 600)
+
+
+def search_local(intent: SearchIntent, lat: float, lon: float) -> dict:
+    """Search our own index: no network, no rate limits."""
+    radii = [intent.radius_m] + ([] if intent.radius_explicit else [r for r in EXPANSION_STEPS if r > intent.radius_m])
+    words = [k for k in map(_safe, intent.keywords) if k]
+    groups = [words] if intent.category else [words or [_safe(intent.raw)]]
+    need = 1 if words else MIN_RESULTS  # one exact "ikea" is an answer; one pharmacy is not much choice
+    found, radius = {}, radii[0]
+    for radius in radii:
+        for group in groups:
+            for p in localdata.find(intent.category, group, lat, lon, radius):
+                found.setdefault(p["id"], p)
+        if len(found) >= need:
+            break
+    if not found and not intent.category:       # LLM tags such as leisure=swimming_pool are also place types
+        for radius in radii:
+            for _, value in intent.osm_tags:
+                found.update({p["id"]: p for p in localdata.find(None, [value.replace("_", " ")], lat, lon, radius)})
+            if len(found) >= MIN_RESULTS:
+                break
+    if intent.emergency == "medical":           # a skin clinic is no use to someone with chest pain
+        real = {k: p for k, p in found.items() if p["kind"] == "hospital" and HOSPITAL.search(p["name"])
+                and not SPECIALIST.search(p["name"])}
+        found = real or found
+    notices = []
+    if not found and intent.category and words:
+        label = intent.label.lower()
+        notices.append(f"No {label} matched “{' '.join(words)}”, so all nearby {label} are shown.")
+        for radius in radii:
+            found = {p["id"]: p for p in localdata.find(intent.category, [], lat, lon, radius)}
+            if len(found) >= MIN_RESULTS:
+                break
+    plain = replace(intent, keywords=[])        # the words were applied in the query already
+    return finish(plain, list(found.values()), radius, "Overture Maps + OpenStreetMap", notices)
+
+
 def finish(intent: SearchIntent, places: list[dict], radius: int, source: str, notices: list[str]) -> dict:
     """Soft filters, sorting and the user-facing notices. Shared by server-side and browser-fetched searches."""
     notices = list(notices)
@@ -267,20 +337,33 @@ def finish(intent: SearchIntent, places: list[dict], radius: int, source: str, n
             label = intent.label.lower()
             notices.append(f"No {label} matched “{' '.join(kws)}” by name, so all nearby {label} are shown.")
 
+    for p in places:
+        p["open_status"] = hours.status(p["opening_hours"])
+    if intent.open_now and not intent.only_24_7:
+        open_now = [p for p in places if p["open_status"] and p["open_status"]["open"]]
+        unknown = [p for p in places if not p["open_status"]]
+        if open_now or unknown:         # drop what we know is shut; be honest about the rest
+            places = open_now + unknown
+        if not open_now:
+            notices.append("None of these publish their hours, so call before you go.")
+
     if intent.only_24_7:
         open_all_day = [p for p in places if p["is_24_7"]]
         if open_all_day:
             places = open_all_day
         else:
-            notices.append("None of these list 24/7 hours on OpenStreetMap, so all results are shown. Call ahead to check.")
+            notices.append("None of these list 24/7 hours in our data, so all results are shown. Call ahead to check.")
 
-    places = sorted(places, key=lambda p: p["distance_m"])
+    places = sorted(places, key=rank)
     return {"places": places[:MAX_RESULTS], "radius_m": radius, "source": source, "notices": notices}
 
 
 async def search(client: httpx.AsyncClient, intent: SearchIntent, lat: float, lon: float) -> dict:
     if not intent.category and not any(map(_safe, intent.keywords or [intent.raw])):
         raise PlacesError("Tell me what you are looking for, e.g. “pharmacies near me”.")
+
+    if localdata.covers(lat, lon):
+        return await asyncio.to_thread(search_local, intent, lat, lon)
 
     steps = plan(intent, lat, lon)
     places: list[dict] = []

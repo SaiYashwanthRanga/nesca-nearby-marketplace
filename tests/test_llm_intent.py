@@ -1,9 +1,6 @@
 """The LLM is untrusted input: its JSON must be validated before it reaches Overpass."""
 
-import json
-
 import httpx
-import pytest
 
 from app import intent as intent_mod
 from app.intent import intent_from_llm, parse
@@ -38,38 +35,22 @@ def test_osm_tags_drive_the_overpass_query():
     assert 'nwr["shop"="bed"]' in q and 'nwr["name"~"mattress",i]' in q
 
 
-@pytest.fixture
-def llm(monkeypatch):
-    intent_mod._llm_cache.clear()
-    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
-    calls = []
-
-    def respond(payload):
-        def handler(request: httpx.Request):
-            calls.append(json.loads(request.content))
-            if payload is None:
-                return httpx.Response(500)
-            return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(payload)}}]})
-        return httpx.AsyncClient(transport=httpx.MockTransport(handler))
-    return respond, calls
-
-
-async def test_llm_is_used_first_and_cached(llm):
-    respond, calls = llm
+async def test_llm_answer_is_cached(openai):
+    respond, calls = openai
     client = respond({"category": "dentist", "osm_tags": [], "keywords": [], "place": None,
                       "radius_km": None, "only_24_7": False, "label": "Dentists"})
     i = await parse("my tooth is paining", client)
     assert i.category == "dentist" and i.parser == "llm"
-    await parse("My tooth  is paining", client)       # same request, different spacing/case
-    assert len(calls) == 1
+    again = await parse("My tooth  is paining?", client)       # same request, different spacing, case, punctuation
+    assert len(calls) == 1 and again.parser == "cache"
     sent = calls[0]
     assert sent["temperature"] == 0 and sent["response_format"]["json_schema"]["strict"] is True
     assert sum(m["role"] == "assistant" for m in sent["messages"]) == len(intent_mod.FEW_SHOT)
 
 
-async def test_llm_failure_falls_back_to_rules(llm):
-    respond, _ = llm
-    i = await parse("pharmacies near me", respond(None))
+async def test_llm_failure_falls_back_to_rules(openai):
+    respond, _ = openai
+    i = await parse("pharmacies my grandmother would like", respond(None))
     assert i.category == "pharmacy" and i.parser == "rules"
 
 
